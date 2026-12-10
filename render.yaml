@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: mashrabov-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false          # Render so'raydi — tokenni o'sha yerga yozasiz
+      - key: WEBHOOK_SECRET
+        generateValue: true

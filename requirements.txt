@@ -2,3 +2,4 @@ aiogram>=3.13,<4
 aiohttp>=3.9
 yt-dlp[default]
 gallery-dl
+telethon

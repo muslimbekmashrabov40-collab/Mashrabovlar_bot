@@ -569,14 +569,13 @@ async def cb_song(call: CallbackQuery):
         await status.edit_text(f"❌ Fayl {MAX_TOTAL // (1024 * 1024)} MB dan katta, yuklab bo'lmadi.")
     except NothingFound as e:
         await status.edit_text(
-            "❌ Bu qo'shiqni hozir yuklab bo'lmadi (YouTube ham, SoundCloud ham topolmadi).\n"
-            f"<i>YouTube sababi: {e.reason or 'noma`lum'}</i>")
+            "😕 Bu qo'shiq hozir topilmadi. Ro'yxatdan boshqasini tanlang.")
     except yt_dlp.utils.DownloadError as e:
         log.warning("Qo'shiq yuklanmadi: %s", e)
-        await status.edit_text(f"❌ Bu qo'shiqni yuklab bo'lmadi.\n<i>Sabab: {short_err(e)}</i>")
+        await status.edit_text("😕 Bu qo'shiq hozir topilmadi. Ro'yxatdan boshqasini tanlang.")
     except Exception as e:
         log.exception("Kutilmagan xato (qo'shiq)")
-        await status.edit_text(f"❌ Xatolik yuz berdi.\n<i>Sabab: {short_err(e)}</i>")
+        await status.edit_text("❌ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -639,10 +638,10 @@ async def cb_download(call: CallbackQuery):
             "❌ Bu linkdan rasm yoki video topilmadi. Post yopiq (private) bo'lishi mumkin.")
     except yt_dlp.utils.DownloadError as e:
         log.warning("DownloadError: %s", e)
-        await status.edit_text(f"❌ Yuklab bo'lmadi.\n<i>Sabab: {short_err(e)}</i>")
+        await status.edit_text("😕 Yuklab bo'lmadi. Linkni tekshiring yoki boshqa linkni urinib ko'ring.")
     except Exception as e:
         log.exception("Kutilmagan xato")
-        await status.edit_text(f"❌ Xatolik yuz berdi.\n<i>Sabab: {short_err(e)}</i>")
+        await status.edit_text("❌ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

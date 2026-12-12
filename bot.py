@@ -96,7 +96,9 @@ class TooBig(Exception):
 
 
 class NothingFound(Exception):
-    pass
+    def __init__(self, reason: str = ""):
+        super().__init__(reason)
+        self.reason = reason
 
 
 def short_err(e: Exception) -> str:
@@ -238,11 +240,13 @@ def clean_title(title: str) -> str:
 
 def audio_with_fallback(url: str, title: str, workdir: str):
     """Avval asl manbadan, bo'lmasa SoundCloud'dan (bir nechta natija bilan) yuklaydi."""
+    first_err = ""
     try:
         return ytdlp_audio(url, workdir)
     except (yt_dlp.utils.DownloadError, NothingFound) as e:
         if "soundcloud" in url:
             raise
+        first_err = short_err(e)
         log.warning("Asl manbadan bo'lmadi (%s): %s", url, str(e)[:300])
     shutil.rmtree(workdir, ignore_errors=True)
     os.makedirs(workdir, exist_ok=True)
@@ -259,7 +263,7 @@ def audio_with_fallback(url: str, title: str, workdir: str):
             log.warning("SoundCloud natija bo'lmadi: %s", str(err)[:200])
             shutil.rmtree(workdir, ignore_errors=True)
             os.makedirs(workdir, exist_ok=True)
-    raise NothingFound()
+    raise NothingFound(first_err)
 
 
 def gallery_download(url: str, workdir: str) -> list[Path]:
@@ -563,10 +567,10 @@ async def cb_song(call: CallbackQuery):
         await status.delete()
     except TooBig:
         await status.edit_text(f"❌ Fayl {MAX_TOTAL // (1024 * 1024)} MB dan katta, yuklab bo'lmadi.")
-    except NothingFound:
+    except NothingFound as e:
         await status.edit_text(
             "❌ Bu qo'shiqni hozir yuklab bo'lmadi (YouTube ham, SoundCloud ham topolmadi).\n"
-            "Ro'yxatdan boshqasini tanlang.")
+            f"<i>YouTube sababi: {e.reason or 'noma`lum'}</i>")
     except yt_dlp.utils.DownloadError as e:
         log.warning("Qo'shiq yuklanmadi: %s", e)
         await status.edit_text(f"❌ Bu qo'shiqni yuklab bo'lmadi.\n<i>Sabab: {short_err(e)}</i>")

@@ -56,7 +56,12 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or secrets.token_hex(16)
 
 PART_LIMIT = 48 * 1024 * 1024        # Telegram bot cheklovi 50 MB — har bir qism shundan kichik
 PHOTO_LIMIT = 10 * 1024 * 1024       # Rasm sifatida yuborish cheklovi
-MAX_TOTAL = 400 * 1024 * 1024        # Bitta yuklash uchun eng katta hajm (tekin server uchun)
+TG_API_ID = os.getenv("TG_API_ID", "").strip()
+TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
+BIG_MODE = bool(TG_API_ID and TG_API_HASH)          # 2 GB gacha yuborish yoqilganmi
+SPLIT_MAX = 400 * 1024 * 1024                        # qismlarga bo'lib yuborish chegarasi
+MAX_TOTAL = (1900 if BIG_MODE else 400) * 1024 * 1024   # bitta yuklash uchun eng katta hajm
+tclient = None                                       # Telethon (MTProto) mijozi, katta fayllar uchun
 MAX_PARALLEL = 2                     # Bir vaqtda nechta yuklash
 SEARCH_COUNT = 8                     # Qidiruv natijalari soni
 
@@ -92,6 +97,12 @@ class TooBig(Exception):
 
 class NothingFound(Exception):
     pass
+
+
+def short_err(e: Exception) -> str:
+    t = re.sub(r"\x1b\[[0-9;]*m", "", str(e))
+    t = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*\S+:\s*)?", "", t.strip())
+    return escape(t[:230])
 
 
 def remember(store: dict, value) -> str:
@@ -197,11 +208,11 @@ def ytdlp_audio(url: str, workdir: str) -> tuple[Path, str, str, int | None]:
     opts["format"] = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True) or {}
-    if info.get("entries"):                       # scsearch1: kabi qidiruvlar
+    if "entries" in info:                         # scsearch kabi qidiruvlar
         info = next((e for e in info["entries"] if e), {}) or {}
     files = list_files(workdir)
     if not files:
-        raise TooBig()
+        raise NothingFound()
     src = max(files, key=lambda p: p.stat().st_size)
     if src.suffix.lower() not in (".m4a", ".mp3"):
         out = src.with_suffix(".mp3")
@@ -215,6 +226,40 @@ def ytdlp_audio(url: str, workdir: str) -> tuple[Path, str, str, int | None]:
     title = info.get("track") or info.get("title") or "Audio"
     artist = info.get("artist") or info.get("uploader") or info.get("channel") or ""
     return src, title, artist, info.get("duration")
+
+
+def clean_title(title: str) -> str:
+    """'Shohjahon Jo'rayev - Zebo (Official Music Video)' -> 'Shohjahon Jo'rayev Zebo'"""
+    t = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", title)
+    t = re.sub(r"(?i)\b(official|music|video|audio|clip|klip|lyrics?|hd|4k|mv|premyera|premiere)\b", " ", t)
+    t = re.sub(r"#\S+|[|/\\_\-–—:]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip() or title
+
+
+def audio_with_fallback(url: str, title: str, workdir: str):
+    """Avval asl manbadan, bo'lmasa SoundCloud'dan (bir nechta natija bilan) yuklaydi."""
+    try:
+        return ytdlp_audio(url, workdir)
+    except (yt_dlp.utils.DownloadError, NothingFound) as e:
+        if "soundcloud" in url:
+            raise
+        log.warning("Asl manbadan bo'lmadi (%s): %s", url, str(e)[:300])
+    shutil.rmtree(workdir, ignore_errors=True)
+    os.makedirs(workdir, exist_ok=True)
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"scsearch5:{clean_title(title)}", download=False) or {}
+    for e in info.get("entries") or []:
+        sc_url = e and (e.get("url") or e.get("webpage_url"))
+        if not sc_url:
+            continue
+        try:
+            return ytdlp_audio(sc_url, workdir)
+        except Exception as err:  # noqa: BLE001
+            log.warning("SoundCloud natija bo'lmadi: %s", str(err)[:200])
+            shutil.rmtree(workdir, ignore_errors=True)
+            os.makedirs(workdir, exist_ok=True)
+    raise NothingFound()
 
 
 def gallery_download(url: str, workdir: str) -> list[Path]:
@@ -280,7 +325,7 @@ def split_media(path: Path) -> list[Path]:
     size = path.stat().st_size
     if size <= PART_LIMIT:
         return [path]
-    if size > MAX_TOTAL:
+    if size > SPLIT_MAX:
         raise TooBig()
     duration = ffprobe_duration(path)
     if duration <= 0:
@@ -311,7 +356,49 @@ async def bot_tag(bot: Bot) -> str:
     return f"\n\n🤖 @{(await bot.me()).username}"
 
 
+def probe_video(path: Path) -> tuple[int, int, int]:
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height:format=duration",
+         "-of", "default=nw=1", str(path)],
+        capture_output=True, text=True, timeout=60)
+    d = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    try:
+        return int(float(d.get("duration", 0))), int(d.get("width", 0)), int(d.get("height", 0))
+    except ValueError:
+        return 0, 0, 0
+
+
+async def send_big(chat_id: int, file: Path, caption: str, kind: str,
+                   title: str = "", artist: str = "", duration=None) -> bool:
+    """50 MB dan katta faylni MTProto orqali (2 GB gacha) yuboradi. Muvaffaqiyatsiz bo'lsa False."""
+    if not tclient or chat_id <= 0:
+        return False
+    try:
+        from telethon.tl.types import (
+            DocumentAttributeAudio, DocumentAttributeVideo, InputPeerUser)
+        peer = InputPeerUser(chat_id, 0)
+        if kind == "video":
+            dur, w, h = await asyncio.to_thread(probe_video, file)
+            attrs = [DocumentAttributeVideo(duration=dur, w=w, h=h, supports_streaming=True)]
+            await tclient.send_file(peer, str(file), caption=caption[:1000], attributes=attrs,
+                                    supports_streaming=True, force_document=False)
+        else:
+            dur = int(duration or ffprobe_duration(file))
+            attrs = [DocumentAttributeAudio(duration=dur, title=title[:64], performer=artist[:64])]
+            await tclient.send_file(peer, str(file), caption=caption[:1000], attributes=attrs,
+                                    force_document=False)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("Katta fayl MTProto orqali yuborilmadi: %s", e)
+        return False
+
+
 async def send_video_parts(msg: Message, file: Path, title: str):
+    if file.stat().st_size > PART_LIMIT:
+        tag0 = await bot_tag(msg.bot)
+        if await send_big(msg.chat.id, file, f"{title}{tag0}", "video"):
+            return
     parts = await asyncio.to_thread(split_media, file)
     tag = await bot_tag(msg.bot)
     n = len(parts)
@@ -321,6 +408,10 @@ async def send_video_parts(msg: Message, file: Path, title: str):
 
 
 async def send_audio_parts(msg: Message, file: Path, title: str, artist: str, duration):
+    if file.stat().st_size > PART_LIMIT:
+        tag0 = await bot_tag(msg.bot)
+        if await send_big(msg.chat.id, file, tag0.strip(), "audio", title, artist, duration):
+            return
     parts = await asyncio.to_thread(split_media, file)
     tag = await bot_tag(msg.bot)
     n = len(parts)
@@ -465,27 +556,23 @@ async def cb_song(call: CallbackQuery):
     workdir = tempfile.mkdtemp(prefix="dl_")
     try:
         async with semaphore:
-            try:
-                file, title, artist, dur = await asyncio.to_thread(ytdlp_audio, song["url"], workdir)
-            except yt_dlp.utils.DownloadError as e:
-                if "soundcloud" in song["url"]:
-                    raise
-                log.warning("YouTube'dan bo'lmadi, SoundCloud'dan urinamiz: %s", e)
-                shutil.rmtree(workdir, ignore_errors=True)
-                os.makedirs(workdir, exist_ok=True)
-                file, title, artist, dur = await asyncio.to_thread(
-                    ytdlp_audio, f"scsearch1:{song['title']}", workdir)
+            file, title, artist, dur = await asyncio.to_thread(
+                audio_with_fallback, song["url"], song["title"], workdir)
             await status.edit_text("📤 Yuborilmoqda...")
             await send_audio_parts(call.message, file, title, artist, dur)
         await status.delete()
     except TooBig:
-        await status.edit_text("❌ Fayl juda katta, yuklab bo'lmadi.")
+        await status.edit_text(f"❌ Fayl {MAX_TOTAL // (1024 * 1024)} MB dan katta, yuklab bo'lmadi.")
+    except NothingFound:
+        await status.edit_text(
+            "❌ Bu qo'shiqni hozir yuklab bo'lmadi (YouTube ham, SoundCloud ham topolmadi).\n"
+            "Ro'yxatdan boshqasini tanlang.")
     except yt_dlp.utils.DownloadError as e:
         log.warning("Qo'shiq yuklanmadi: %s", e)
-        await status.edit_text("❌ Bu qo'shiqni yuklab bo'lmadi. Ro'yxatdan boshqasini tanlang.")
-    except Exception:
+        await status.edit_text(f"❌ Bu qo'shiqni yuklab bo'lmadi.\n<i>Sabab: {short_err(e)}</i>")
+    except Exception as e:
         log.exception("Kutilmagan xato (qo'shiq)")
-        await status.edit_text("❌ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
+        await status.edit_text(f"❌ Xatolik yuz berdi.\n<i>Sabab: {short_err(e)}</i>")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -548,11 +635,10 @@ async def cb_download(call: CallbackQuery):
             "❌ Bu linkdan rasm yoki video topilmadi. Post yopiq (private) bo'lishi mumkin.")
     except yt_dlp.utils.DownloadError as e:
         log.warning("DownloadError: %s", e)
-        await status.edit_text(
-            "❌ Yuklab bo'lmadi. Link to'g'riligini tekshiring yoki birozdan keyin urinib ko'ring.")
-    except Exception:
+        await status.edit_text(f"❌ Yuklab bo'lmadi.\n<i>Sabab: {short_err(e)}</i>")
+    except Exception as e:
         log.exception("Kutilmagan xato")
-        await status.edit_text("❌ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
+        await status.edit_text(f"❌ Xatolik yuz berdi.\n<i>Sabab: {short_err(e)}</i>")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -565,7 +651,23 @@ async def set_commands(bot: Bot):
     ])
 
 
+async def start_telethon():
+    global tclient
+    if not BIG_MODE:
+        return
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        c = TelegramClient(StringSession(), int(TG_API_ID), TG_API_HASH)
+        await c.start(bot_token=BOT_TOKEN)
+        tclient = c
+        log.info("Telethon ulandi: 2 GB gacha fayl yuborish yoqilgan")
+    except Exception as e:  # noqa: BLE001
+        log.warning("Telethon ishga tushmadi (50 MB dan kattalar qismlarga bo'linadi): %s", e)
+
+
 async def on_startup(bot: Bot, dispatcher: Dispatcher):
+    await start_telethon()
     await set_commands(bot)
     await bot.set_webhook(
         f"{BASE_URL}{WEBHOOK_PATH}",
@@ -602,6 +704,7 @@ def main():
         web.run_app(app, host="0.0.0.0", port=PORT)
     else:
         async def run():
+            await start_telethon()
             await set_commands(bot)
             await bot.delete_webhook(drop_pending_updates=False)
             log.info("Polling rejimida ishga tushdi")

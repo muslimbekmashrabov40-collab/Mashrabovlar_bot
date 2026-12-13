@@ -57,7 +57,8 @@ TG_API_ID = os.getenv("TG_API_ID", "").strip()
 TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
 BIG_MODE = bool(TG_API_ID and TG_API_HASH)               # 2 GB gacha yuborish yoqilganmi
 SPLIT_MAX = 400 * 1024 * 1024                            # qismlarga bo'lib yuborish chegarasi
-MAX_TOTAL = (1900 if BIG_MODE else 400) * 1024 * 1024    # bitta yuklash uchun eng katta hajm
+BIG_LIMIT = 1900 * 1024 * 1024                           # bitta fayl uchun Telegram chegarasi (2 GB dan kichik)
+MAX_TOTAL = (3200 if BIG_MODE else 400) * 1024 * 1024    # bitta yuklash uchun eng katta hajm
 MAX_PARALLEL = 2
 PAGE_SIZE = 8
 SEARCH_COUNT = 24
@@ -494,17 +495,17 @@ def probe_video(path: Path) -> tuple[int, int, int]:
         return 0, 0, 0
 
 
-def split_media(path: Path) -> list[Path]:
-    """50 MB dan katta faylni qayta kodlamasdan qismlarga bo'ladi (katta rejim ishlamasa)."""
+def split_media(path: Path, limit: int = PART_LIMIT, max_size: int = SPLIT_MAX) -> list[Path]:
+    """Katta faylni qayta kodlamasdan, har biri `limit` dan kichik qismlarga bo'ladi."""
     size = path.stat().st_size
-    if size <= PART_LIMIT:
+    if size <= limit:
         return [path]
-    if size > SPLIT_MAX:
+    if size > max_size:
         raise TooBig()
     duration = ffprobe_duration(path)
     if duration <= 0:
         raise TooBig()
-    parts = math.ceil(size / (PART_LIMIT * 0.85))
+    parts = math.ceil(size / (limit * 0.85))
     for attempt in range(4):
         seg = max(5.0, duration / parts)
         outdir = path.parent / f"_parts{attempt}"
@@ -514,7 +515,7 @@ def split_media(path: Path) -> list[Path]:
                         "-reset_timestamps", "1", str(outdir / f"qism_%03d{path.suffix}")],
                        check=True, timeout=1800)
         out = sorted(outdir.iterdir())
-        if out and all(p.stat().st_size <= PART_LIMIT for p in out):
+        if out and all(p.stat().st_size <= limit for p in out):
             path.unlink(missing_ok=True)
             return out
         shutil.rmtree(outdir, ignore_errors=True)
@@ -589,8 +590,18 @@ async def send_big(chat_id: int, file: Path, caption: str, kind: str,
 
 async def send_video_parts(msg: Message, uid: int, file: Path, title: str):
     tag = await bot_tag(msg.bot)
-    if file.stat().st_size > PART_LIMIT and await send_big(msg.chat.id, file, f"{title}{tag}", "video"):
-        return
+    if file.stat().st_size > PART_LIMIT and tclient:
+        big = await asyncio.to_thread(split_media, file, BIG_LIMIT, MAX_TOTAL)
+        n = len(big)
+        for i, p in enumerate(big, 1):
+            label = escape(title) + (f"\n{tr(uid, 'part', i=i, n=n)}" if n > 1 else "")
+            if await send_big(msg.chat.id, p, f"{label}{tag}", "video"):
+                continue
+            if i == 1 and n == 1:
+                break                              # katta rejim ishlamadi — oddiy usulga o'tamiz
+            raise RuntimeError("Katta fayl qismlari to'liq yuborilmadi")
+        else:
+            return
     parts = await asyncio.to_thread(split_media, file)
     n = len(parts)
     for i, p in enumerate(parts, 1):
@@ -600,9 +611,18 @@ async def send_video_parts(msg: Message, uid: int, file: Path, title: str):
 
 async def send_audio_parts(msg: Message, uid: int, file: Path, title: str, artist: str, duration):
     tag = await bot_tag(msg.bot)
-    if file.stat().st_size > PART_LIMIT and await send_big(
-            msg.chat.id, file, tag.strip(), "audio", title, artist, duration):
-        return
+    if file.stat().st_size > PART_LIMIT and tclient:
+        big = await asyncio.to_thread(split_media, file, BIG_LIMIT, MAX_TOTAL)
+        n = len(big)
+        for i, p in enumerate(big, 1):
+            t = title if n == 1 else f"{title} ({i}/{n})"
+            if await send_big(msg.chat.id, p, tag.strip(), "audio", t, artist, duration if n == 1 else None):
+                continue
+            if i == 1 and n == 1:
+                break                              # katta rejim ishlamadi — oddiy usulga o'tamiz
+            raise RuntimeError("Katta fayl qismlari to'liq yuborilmadi")
+        else:
+            return
     parts = await asyncio.to_thread(split_media, file)
     n = len(parts)
     for i, p in enumerate(parts, 1):
@@ -1030,4 +1050,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-  
+

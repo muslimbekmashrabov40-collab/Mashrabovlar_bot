@@ -92,6 +92,17 @@ langs: dict[int, str] = {}
 tclient = None                                           # Telethon (MTProto) — katta fayllar uchun
 
 
+last_errors: list[str] = []
+# YouTube'ga kirishning turli usullari (biri bloklansa, keyingisi sinaladi)
+YT_CLIENTS = [None, ["android_vr"], ["tv"], ["ios"], ["mweb"], ["web_embedded"]]
+
+
+def note_err(where: str, e: Exception):
+    t = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("\n", " ")
+    last_errors.append(f"{where}: {t[:160]}")
+    del last_errors[:-8]
+
+
 class TooBig(Exception):
     pass
 
@@ -327,13 +338,30 @@ def list_files(workdir: str) -> list[Path]:
         key=lambda p: p.name)
 
 
+def yt_extract(url: str, opts: dict, download: bool = True) -> dict:
+    """YouTube uchun bir necha 'klient' usulini birma-bir sinab ko'radi."""
+    sets = YT_CLIENTS if re.search(r"youtu", url) else [None]
+    last = None
+    for cs in sets:
+        o = dict(opts)
+        if cs:
+            o["extractor_args"] = {"youtube": {"player_client": cs}}
+        try:
+            with yt_dlp.YoutubeDL(o) as ydl:
+                return ydl.extract_info(url, download=download) or {}
+        except yt_dlp.utils.DownloadError as e:
+            last = e
+            note_err(f"{'/'.join(cs) if cs else 'default'}", e)
+            log.warning("yt-dlp [%s] bo'lmadi: %s", cs or "default", short_err(e))
+    raise last
+
+
 def ytdlp_video(url: str, workdir: str, height: int = 720) -> tuple[Path, str]:
     opts = ydl_opts(workdir)
     opts["format"] = (f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/b[height<={height}][ext=mp4]/"
                       f"bv*[height<={height}]+ba/b[height<={height}]/b")
     opts["merge_output_format"] = "mp4"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True) or {}
+    info = yt_extract(url, opts)
     files = [p for p in list_files(workdir) if p.suffix.lower() in VIDEO_EXT]
     if not files:
         raise TooBig()
@@ -343,8 +371,7 @@ def ytdlp_video(url: str, workdir: str, height: int = 720) -> tuple[Path, str]:
 def ytdlp_audio(url: str, workdir: str) -> tuple[Path, str, str, int | None]:
     opts = ydl_opts(workdir)
     opts["format"] = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True) or {}
+    info = yt_extract(url, opts)
     if "entries" in info:
         info = next((e for e in info["entries"] if e), {}) or {}
     files = list_files(workdir)
@@ -407,7 +434,8 @@ def gallery_download(url: str, workdir: str) -> list[Path]:
 def search_music(query: str, count: int = SEARCH_COUNT, by_date: bool = False,
                  songs_only: bool = False) -> list[dict]:
     """YouTube'dan (bo'lmasa SoundCloud'dan) qidiradi."""
-    for prefix in (("ytsearchdate" if by_date else "ytsearch"), "scsearch"):
+    prefixes = (["ytsearchdate", "ytsearch"] if by_date else ["ytsearch"]) + ["scsearch"]
+    for prefix in prefixes:
         opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
         if COOKIE_FILE:
             opts["cookiefile"] = COOKIE_FILE
@@ -415,6 +443,7 @@ def search_music(query: str, count: int = SEARCH_COUNT, by_date: bool = False,
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(f"{prefix}{count}:{query}", download=False) or {}
         except Exception as e:  # noqa: BLE001
+            note_err(f"qidiruv {prefix}", e)
             log.warning("%s qidiruv xatosi: %s", prefix, short_err(e))
             continue
         results = []
@@ -424,15 +453,24 @@ def search_music(query: str, count: int = SEARCH_COUNT, by_date: bool = False,
             url = e.get("url") or e.get("webpage_url")
             if not url:
                 continue
-            dur = e.get("duration")
-            if songs_only and dur and not (60 <= dur <= 900):
-                continue
             if prefix.startswith("ytsearch") and not url.startswith("http"):
                 url = f"https://www.youtube.com/watch?v={e.get('id') or url}"
             results.append({"url": url, "title": e.get("title") or "—",
-                            "artist": e.get("uploader") or e.get("channel") or "", "duration": dur})
+                            "artist": e.get("uploader") or e.get("channel") or "",
+                            "duration": e.get("duration")})
+        if songs_only:
+            songs = [r for r in results if not r["duration"] or 60 <= r["duration"] <= 900]
+            results = songs or results
         if results:
             return results
+    return []
+
+
+def search_first(queries: list[str], count: int, by_date: bool = False) -> list[dict]:
+    for q in queries:
+        r = search_music(q, count, by_date, True)
+        if r:
+            return r
     return []
 
 
@@ -651,6 +689,46 @@ async def cmd_help(message: Message):
     await message.answer(tr(uid, "help"), reply_markup=menu_kb(uid))
 
 
+def yt_probe() -> list[str]:
+    """YouTube'ga kirish usullarini sinaydi (tashxis uchun)."""
+    out = []
+    for cs in YT_CLIENTS:
+        o = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 20}
+        if COOKIE_FILE:
+            o["cookiefile"] = COOKIE_FILE
+        if cs:
+            o["extractor_args"] = {"youtube": {"player_client": cs}}
+        name = "/".join(cs) if cs else "default"
+        try:
+            with yt_dlp.YoutubeDL(o) as ydl:
+                info = ydl.extract_info("https://www.youtube.com/watch?v=jNQXAC9IVRw", download=False)
+            fm = len([f for f in (info or {}).get("formats", []) if f.get("url")])
+            out.append(f"✅ {name}: ishlaydi ({fm} format)")
+        except Exception as e:  # noqa: BLE001
+            out.append(f"❌ {name}: {short_err(e)[:90]}")
+    return out
+
+
+@router.message(Command("debug"))
+async def cmd_debug(message: Message):
+    status = await message.answer("🔧 Tekshirilmoqda (1 daqiqagacha)...")
+    cookie_info = "yo'q"
+    if COOKIE_FILE:
+        try:
+            txt = Path(COOKIE_FILE).read_text(encoding="utf-8", errors="ignore")
+            n = sum(1 for ln in txt.splitlines() if ln.strip() and not ln.startswith("#"))
+            cookie_info = f"bor ({n} ta qator, youtube: {'ha' if 'youtube' in txt else 'YOQ'})"
+        except Exception:  # noqa: BLE001
+            cookie_info = "o'qib bo'lmadi"
+    probe = await asyncio.to_thread(yt_probe)
+    head = (f"yt-dlp: {yt_dlp.version.__version__}\nCookies: {cookie_info}\n"
+            f"Katta fayl (Telethon): {'yoqilgan' if tclient else 'o`chiq'}\n"
+            f"deno: {'bor' if shutil.which('deno') else 'YOQ'} · ffmpeg: {'bor' if shutil.which('ffmpeg') else 'YOQ'}\n\n")
+    errs = "\n".join(last_errors[-4:]) or "—"
+    await status.edit_text(escape(head) + "\n".join(escape(x) for x in probe)
+                           + "\n\nSo'nggi xatolar:\n" + escape(errs)[:1500])
+
+
 @router.message(Command("lang"))
 async def cmd_lang(message: Message):
     await ask_language(message)
@@ -686,10 +764,12 @@ async def menu_button(message: Message):
         status = await message.answer(tr(uid, "loading_list"))
         if action == "new":
             results = await asyncio.to_thread(
-                search_music, "yangi o'zbekcha qo'shiqlar 2026 official music video", 40, True, True)
+                search_first, ["yangi o'zbekcha qo'shiqlar 2026", "o'zbek qo'shiqlari yangi",
+                               "uzbek music new"], 30, True)
         else:
             results = await asyncio.to_thread(
-                search_music, "eng mashhur o'zbek qo'shiqlari 2026 top hit", 40, False, True)
+                search_first, ["eng mashhur o'zbek qo'shiqlari 2026", "top o'zbek qo'shiqlar",
+                               "uzbek music top hits"], 30)
         if not results:
             await status.edit_text(tr(uid, "no_results"))
             return
@@ -950,3 +1030,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+  
